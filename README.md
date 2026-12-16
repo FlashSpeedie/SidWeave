@@ -34,6 +34,11 @@ SidWeave sits between your AI agent and model providers, making existing agents 
 - **OpenAI-compatible API** – Drop-in replacement for existing OpenAI clients
 - **Local-first** – Runs entirely on your machine with Ollama; cloud providers optional
 
+NVIDIA NIM models that return an explicit 404 during an API completion are marked unavailable
+and removed from the available model list and automatic routing. Selecting one again returns a
+clear 404 without calling the provider. Discovery can confirm availability again on restart;
+temporary failures such as rate limits and server errors do not disable a model.
+
 ## Quick Start
 
 ```powershell

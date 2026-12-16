@@ -7,6 +7,7 @@ import sys
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from http import HTTPStatus
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -24,6 +25,7 @@ from sidweave.providers import (
     ChatMessage,
     ProviderGateway,
 )
+from sidweave.providers.gateway import ProviderCompletionError
 from sidweave.routing import RoutingConstraints, RoutingEngine, RoutingStrategy
 
 logging.basicConfig(level=logging.INFO, stream=sys.stdout, force=True)
@@ -152,6 +154,28 @@ async def list_models() -> ModelListResponse:
     )
 
 
+async def _check_model_unavailable(name: str, error: Exception) -> None:
+    """Retire an advertised NIM model only after an explicit provider 404."""
+    if not isinstance(error, ProviderCompletionError) or error.provider_name != "nvidia_nim":
+        return
+    assert _runtime is not None
+    registry = _runtime.get_component("model_registry")
+    assert isinstance(registry, ModelRegistry)
+    model = await registry.get_model(name)
+    if model is None or model.provider != "nvidia_nim":
+        return
+    cause: BaseException | None = error
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        response = getattr(cause, "response", None)
+        status = getattr(cause, "status_code", None) or getattr(response, "status_code", None)
+        if status == HTTPStatus.NOT_FOUND:
+            await registry.mark_unavailable(name)
+            raise HTTPException(404, f"Model unavailable: {name}. Choose another model.") from error
+        cause = cause.__cause__
+
+
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
 async def chat_completions(
     request: ChatCompletionRequest,
@@ -197,6 +221,9 @@ async def chat_completions(
         assert isinstance(model_registry, ModelRegistry)
         model = await model_registry.get_model(request.model) if model_registry else None
 
+        if model and not model.is_available:
+            raise HTTPException(404, f"Model unavailable: {request.model}. Choose another model.")
+
         if model:
             # Use specified model
             provider_request = ChatCompletionRequest(
@@ -212,11 +239,13 @@ async def chat_completions(
             try:
                 response = await provider_gateway.chat_completion(provider_request)
             except Exception as e:
+                await _check_model_unavailable(request.model, e)
                 raise HTTPException(500, f"Provider error: {e}") from e
         else:
             raise HTTPException(404, f"Model not found: {request.model}")
     else:
         # Route to best model
+        selected_name = None
         try:
             routing_result = await routing_engine.route(
                 task_category="chat",
@@ -224,8 +253,9 @@ async def chat_completions(
                 constraints=constraints,
             )
 
+            selected_name = routing_result.selected_model.name
             provider_request = ChatCompletionRequest(
-                model=routing_result.selected_model.name,
+                model=selected_name,
                 messages=messages,
                 temperature=request.temperature,
                 max_tokens=request.max_tokens,
@@ -236,6 +266,8 @@ async def chat_completions(
 
             response = await provider_gateway.chat_completion(provider_request)
         except Exception as e:
+            if selected_name is not None:
+                await _check_model_unavailable(selected_name, e)
             raise HTTPException(500, f"Routing/provider error: {e}") from e
 
     if request.stream:
