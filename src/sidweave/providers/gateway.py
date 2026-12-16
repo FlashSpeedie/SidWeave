@@ -19,6 +19,14 @@ from sidweave.config import Settings
 logger = logging.getLogger(__name__)
 
 
+class ProviderCompletionError(RuntimeError):
+    """A failed completion, retaining which provider produced the final error."""
+
+    def __init__(self, provider_name: str, error: Exception) -> None:
+        self.provider_name = provider_name
+        super().__init__(f"All providers failed. Last error: {error}")
+
+
 class ProviderType(StrEnum):
     """Supported provider types."""
     OLLAMA = "ollama"
@@ -611,6 +619,7 @@ class ProviderGateway:
         provider_order = self._get_provider_order(preferred_provider)
 
         last_error = None
+        last_provider = ""
         for provider_name in provider_order:
             provider = self.providers.get(provider_name)
             if not provider or not provider.is_healthy:
@@ -625,6 +634,7 @@ class ProviderGateway:
                 )
             except Exception as e:
                 last_error = e
+                last_provider = provider_name
                 logger.warning(f"Provider {provider_name} failed: {e}")
                 # Check if we should fallback
                 if not self.settings.provider.fallback_to_cloud and provider_name != "ollama":
@@ -635,7 +645,7 @@ class ProviderGateway:
 
         if last_error is None:
             raise RuntimeError("No healthy providers available")  # noqa: TRY003
-        raise RuntimeError(f"All providers failed. Last error: {last_error}")  # noqa: TRY003
+        raise ProviderCompletionError(last_provider, last_error) from last_error
 
     def _get_provider_order(self, preferred: str | None) -> list[str]:
         """Get provider order for fallback."""

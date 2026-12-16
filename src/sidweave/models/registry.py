@@ -371,6 +371,15 @@ class ModelRegistry:
                 metadata=model.metadata if isinstance(model.metadata, dict) else {},
             )
 
+    async def mark_unavailable(self, name: str) -> None:
+        """Stop offering a model until discovery confirms it again."""
+        async with get_session() as session:
+            model = await ModelRepository(session).get_by_name(name)
+            if model:
+                model.is_available = False
+        if name in self._models:
+            self._models[name].is_available = False
+
     async def register_model(self, model: ModelInfo) -> None:
         """Register a new model."""
         async with get_session() as session:
